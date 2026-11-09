@@ -43,7 +43,7 @@ def _(mo):
 
     ROOT = mo.notebook_dir().parent.parent    # src/notebooks -> <repo>
     os.chdir(ROOT); sys.path.insert(0, str(ROOT))
-    from src.code.treebank import context_counts, parse_conllu, root_paths
+    from src.code.treebank import context_counts, parse_conllu, root_paths, typed_path_counts
     from src.code.syntax_probe import prototypes, sentence_index, train_probe
     from src.code.geometry import predicted_geometry
     from src.code.plot_utils import save_figure
@@ -62,6 +62,7 @@ def _(mo):
         prototypes,
         root_paths,
         save_figure,
+        typed_path_counts,
         sentence_index,
         spearmanr,
         train_probe,
@@ -259,6 +260,149 @@ def _(FIGURES, Gc_kern, Gc_pos, Xte, Xtr, np, plt, probe, save_figure, sentence_
         _ax.set_xticks(range(len(types)), types, rotation=90, fontsize=7); _ax.set_yticks(range(len(types)), types, fontsize=7)
     _fig.tight_layout()
     save_figure(_fig, FIGURES / "syntax_fig2c_and_type_means.png")
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## 3. The typed-path kernel: how far up the tree the code remembers
+
+    Rows: tree positions (relation sequences from the root) seen at least 30 times. Columns: the 80 commonest
+    typed paths of up to 3 steps (a step up is labelled by the relation left, a step down by the child's
+    relation) x part of speech. Entries: the log rate, per word at that position, of meeting that part of speech
+    at the end of that path (smoothed by 1/2). Factored, $E = U\sqrt{S}$, one code per position. Each code set
+    (the kernel's, and Llama's per-position means, raw and in polar-probe space) is fit by least squares on
+    features of the position, scored by 5-fold cross-validated $R^2$ over positions on its top 5 and 20 PCs:
+    **path sum** (count of each relation on the path, one vector per relation), **+ last k** (one-hot of the last
+    k relations). Controls: **own relation only**, **depth only**, and **shuffled** (positions permuted against
+    their codes). Last, the relation vectors (the path-sum coefficients) of the kernel and of Llama's raw codes,
+    compared by their cosines, centred over relations; control: part-of-speech differences.
+    """)
+    return
+
+
+@app.cell
+def _(Counter, Xtr, np, predicted_geometry, probe, root_paths, tr, typed_path_counts):
+    occ = Counter(p for s in tr for p in root_paths(s))
+    ROWS = [p for p, n in occ.items() if n >= 30]
+    _counts = typed_path_counts(tr, max_len=3)
+    _tot = Counter()
+    for _c in _counts.values():
+        for (_p, _), _n in _c.items():
+            _tot[_p] += _n
+    _UPOS = sorted({u for s in tr for u in s["upos"]})
+    _paths = [p for p, _ in _tot.most_common(80)]
+    _ci = {c: i for i, c in enumerate((p, u) for p in _paths for u in _UPOS)}
+    _C = np.zeros((len(ROWS), len(_ci)))
+    for _r, _p in enumerate(ROWS):
+        for _k, _n in _counts[_p].items():
+            if _k in _ci:
+                _C[_r, _ci[_k]] = _n
+    E_full = predicted_geometry(np.log((_C + 0.5) / np.array([occ[p] for p in ROWS])[:, None]))
+    _ri = {p: i for i, p in enumerate(ROWS)}
+    _lab = np.array([_ri.get(p, -1) for s in tr for p in root_paths(s)]); _m = _lab >= 0
+
+
+    def position_means(Z):
+        H = np.zeros((len(ROWS), Z.shape[1])); np.add.at(H, _lab[_m], Z[_m])
+        return H / np.bincount(_lab[_m], minlength=len(ROWS))[:, None]
+
+
+    CODES = {"corpus kernel": E_full, "Llama raw": position_means(Xtr),
+             "Llama polar-probe space": position_means(((Xtr - probe["mu"]) / probe["sd"]) @ probe["B"].T)}
+    print(f"{len(ROWS)} positions x {len(_paths)} typed paths x {len(_UPOS)} parts of speech")
+    return CODES, ROWS
+
+
+@app.cell
+def _(CODES, FIGURES, ROWS, np, plt, save_figure):
+    _R = sorted({r for p in ROWS for r in p}); _ix = {r: i for i, r in enumerate(_R)}; _D = max(map(len, ROWS))
+
+
+    def features(kind):
+        out = []
+        for p in ROWS:
+            f = []
+            if kind.startswith("path sum"):
+                v = np.zeros(len(_R))
+                for r in p:
+                    v[_ix[r]] += 1
+                f.append(v)
+                for j in range(1, int(kind[-1]) + 1 if kind[-1].isdigit() else 1):
+                    u = np.zeros(len(_R) + 1); u[_ix[p[-j]] if len(p) >= j else len(_R)] = 1; f.append(u)
+            elif kind == "own relation only":
+                u = np.zeros(len(_R) + 1); u[_ix[p[-1]] if p else len(_R)] = 1; f.append(u)
+            elif kind == "depth only":
+                u = np.zeros(_D + 1); u[len(p)] = 1; f.append(u)
+            out.append(np.concatenate(f))
+        return np.c_[np.ones(len(ROWS)), np.array(out)]
+
+
+    def pcs(M, k):
+        M = M - M.mean(0); U, S, _ = np.linalg.svd(M, full_matrices=False)
+        return U[:, :k] * S[:k]
+
+
+    def cv_r2(X, Y, shuffle=False):
+        rng = np.random.default_rng(0); Y = Y[rng.permutation(len(Y))] if shuffle else Y
+        idx = rng.permutation(len(Y)); err = 0.0
+        for f in range(5):
+            te = idx[f::5]; trn = np.setdiff1d(idx, te)
+            A = np.linalg.lstsq(X[trn], Y[trn], rcond=None)[0]; err += ((Y[te] - X[te] @ A) ** 2).sum()
+        return 1 - err / ((Y - Y.mean(0)) ** 2).sum()
+
+
+    KINDS = ["depth only", "own relation only", "path sum", "path sum + last 1", "path sum + last 2", "path sum + last 3"]
+    fits = {(c, k): {kind: cv_r2(features(kind), pcs(Y, k)) for kind in KINDS} | {"shuffled": cv_r2(features("path sum + last 1"), pcs(Y, k), True)}
+            for c, Y in CODES.items() for k in (5, 20)}
+    for (_c, _k), _f in fits.items():
+        print(f"{_c:24s} top {_k:2d}: " + " | ".join(f"{n} {v:.2f}" for n, v in _f.items()))
+    _fig, _axes = plt.subplots(1, 2, figsize=(13, 3.8), sharey=True)
+    for _ax, _k in zip(_axes, (5, 20)):
+        _w = 0.27
+        for _i, _c in enumerate(CODES):
+            _v = list(fits[_c, _k].values())
+            _ax.bar(np.arange(len(_v)) + (_i - 1) * _w, _v, _w, label=_c)
+        _ax.set_xticks(range(len(KINDS) + 1), KINDS + ["shuffled"], rotation=30, ha="right", fontsize=8)
+        _ax.set_title(f"top {_k} PCs"); _ax.axhline(0, color="0.5", lw=0.6)
+    _axes[0].set_ylabel("cross-validated R2"); _axes[0].legend(frameon=False, fontsize=8)
+    _fig.tight_layout(); save_figure(_fig, FIGURES / "syntax_path_sum_fits.png")
+    return features, pcs
+
+
+@app.cell
+def _(CODES, COMMON, FIGURES, ROWS, features, np, pcs, plt, save_figure, spearmanr, tr):
+    _R = sorted({r for p in ROWS for r in p})
+    _X = features("path sum + last 1")
+
+
+    def relation_vectors(Y, k=20):
+        A = np.linalg.lstsq(_X, pcs(Y, k), rcond=None)[0]
+        return {r: A[1 + i] for i, r in enumerate(_R)}                       # the path-sum coefficient of each relation
+
+
+    _types = [t for t in COMMON if t in _R]
+    _UPOS = sorted({u for s in tr for u in s["upos"]}); _pos = {}
+    for _s in tr:
+        for _j, (_h, _r) in enumerate(zip(_s["heads"], _s["rels"])):
+            if _h >= 0 and _r in _types:
+                _v = np.zeros(len(_UPOS)); _v[_UPOS.index(_s["upos"][_j])] += 1; _v[_UPOS.index(_s["upos"][_h])] -= 1
+                _pos.setdefault(_r, []).append(_v)                          # dependent minus head, as the path step
+    _cos = lambda V: (lambda W: W @ W.T)((V - V.mean(0)) / np.linalg.norm(V - V.mean(0), axis=1, keepdims=True))
+    G = {"Llama raw": _cos(np.array([relation_vectors(CODES["Llama raw"])[t] for t in _types])),
+         "corpus kernel": _cos(np.array([relation_vectors(CODES["corpus kernel"])[t] for t in _types])),
+         "part of speech": _cos(np.array([np.mean(_pos[t], 0) for t in _types]))}
+    _iu = np.triu_indices(len(_types), 1)
+    _part = lambda a, b, z: spearmanr(a - np.polyval(np.polyfit(z, a, 1), z), b - np.polyval(np.polyfit(z, b, 1), z))[0]
+    print(f"relation vectors (path-sum coefficients), Llama raw vs: corpus kernel {spearmanr(G['corpus kernel'][_iu], G['Llama raw'][_iu])[0]:.2f} | "
+          f"part of speech {spearmanr(G['part of speech'][_iu], G['Llama raw'][_iu])[0]:.2f} | kernel beyond part of speech "
+          f"{_part(G['corpus kernel'][_iu], G['Llama raw'][_iu], G['part of speech'][_iu]):.2f}")
+    _fig, _axes = plt.subplots(1, 3, figsize=(15, 4.6))
+    for _ax, (_t, _G) in zip(_axes, G.items()):
+        _ax.imshow(_G, cmap="RdBu_r", vmin=-1, vmax=1); _ax.set_title(f"relation vectors: {_t}", fontsize=10)
+        _ax.set_xticks(range(len(_types)), _types, rotation=90, fontsize=7); _ax.set_yticks(range(len(_types)), _types, fontsize=7)
+    _fig.tight_layout(); save_figure(_fig, FIGURES / "syntax_relation_vectors.png")
     return
 
 
