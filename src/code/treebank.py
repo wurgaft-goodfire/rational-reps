@@ -90,6 +90,34 @@ def typed_path_counts(sentences, max_len, key="upos"):
     return out
 
 
+SITES = ["self", "parent", "grandparent", "higher ancestor", "elsewhere"]
+
+
+def forward_counts(sentences, rows, offsets, classes, key="upos"):
+    """``(words, sites)`` for the tree positions ``rows``: how often the word ``k`` ahead of a word at each position
+    has each class (one block of len(classes) + 1 columns per offset, the last 'END' past the sentence), and where
+    it attaches relative to that word (one block of len(SITES) per offset: to the word itself, its parent, its
+    grandparent, a higher ancestor, or elsewhere)."""
+    ri = {p: i for i, p in enumerate(rows)}; B = len(classes) + 1
+    words = np.zeros((len(rows), len(offsets) * B)); sites = np.zeros((len(rows), len(offsets) * len(SITES)))
+    for s in sentences:
+        heads, n = s["heads"], len(s["heads"])
+        for i, rp in enumerate(root_paths(s)):
+            if rp not in ri:
+                continue
+            r, anc, a = ri[rp], [], heads[i]
+            while a >= 0:
+                anc.append(a); a = heads[a]
+            for b, k in enumerate(offsets):
+                j = i + k
+                words[r, b * B + (classes.index(s[key][j]) if j < n else len(classes))] += 1
+                if j < n:
+                    h = heads[j]
+                    site = 0 if h == i else 1 if anc[:1] == [h] else 2 if anc[1:2] == [h] else 3 if h in anc[2:] else 4
+                    sites[r, b * len(SITES) + site] += 1
+    return words, sites
+
+
 def tree_distances(heads):
     """Path lengths between every pair of words in the dependency tree."""
     n = len(heads); D = np.full((n, n), n, dtype=int); np.fill_diagonal(D, 0)

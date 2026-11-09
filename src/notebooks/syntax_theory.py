@@ -43,7 +43,7 @@ def _(mo):
 
     ROOT = mo.notebook_dir().parent.parent    # src/notebooks -> <repo>
     os.chdir(ROOT); sys.path.insert(0, str(ROOT))
-    from src.code.treebank import context_counts, parse_conllu, root_paths, typed_path_counts
+    from src.code.treebank import context_counts, forward_counts, parse_conllu, root_paths, typed_path_counts
     from src.code.syntax_probe import prototypes, sentence_index, train_probe
     from src.code.geometry import predicted_geometry
     from src.code.plot_utils import save_figure
@@ -55,6 +55,7 @@ def _(mo):
         Counter,
         FIGURES,
         context_counts,
+        forward_counts,
         np,
         parse_conllu,
         plt,
@@ -403,6 +404,108 @@ def _(CODES, COMMON, FIGURES, ROWS, features, np, pcs, plt, save_figure, spearma
         _ax.imshow(_G, cmap="RdBu_r", vmin=-1, vmax=1); _ax.set_title(f"relation vectors: {_t}", fontsize=10)
         _ax.set_xticks(range(len(_types)), _types, rotation=90, fontsize=7); _ax.set_yticks(range(len(_types)), _types, fontsize=7)
     _fig.tight_layout(); save_figure(_fig, FIGURES / "syntax_relation_vectors.png")
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## 4. The forward kernel: what a tree position predicts about the next words
+
+    Rows: the same tree positions. Columns: the part of speech of the word 1, 2 and 3 ahead (or the sentence's
+    end), one distribution per offset: $\log p(\text{class at } +k \mid \text{position})$, centred per offset,
+    factored as before. This is what next-token prediction pins down, so the theory predicts the geometry from it.
+    **Theory**: the analytical form (path sum + own relation) fit to the forward kernel's codes, its 5-fold
+    cross-validated predictions. RDMs over the 40 commonest positions (ordered by own relation, then path);
+    RSA (Spearman of pairwise distances) by layer over positions seen at least 100 times.
+    """)
+    return
+
+
+@app.cell
+def _(CACHE, CODES, ROWS, features, forward_counts, np, pcs, predicted_geometry, root_paths, tr):
+    _UPOS = sorted({u for s in tr for u in s["upos"]})
+    _W, _ = forward_counts(tr, ROWS, (1, 2, 3), _UPOS)
+    _B = len(_UPOS) + 1
+    _L = np.concatenate([np.log((b + 0.5) / (b + 0.5).sum(1, keepdims=True)) for b in np.split(_W, 3, axis=1)], 1)
+    _L = np.concatenate([b - b.mean(1, keepdims=True) for b in np.split(_L, 3, axis=1)], 1)
+    E_fwd = predicted_geometry(_L)
+
+
+    def cv_predict(X, Y):
+        idx = np.random.default_rng(0).permutation(len(Y)); out = np.zeros_like(Y)
+        for f in range(5):
+            te = idx[f::5]; trn = np.setdiff1d(idx, te)
+            out[te] = X[te] @ np.linalg.lstsq(X[trn], Y[trn], rcond=None)[0]
+        return out
+
+
+    E_theory = cv_predict(features("path sum + last 1"), pcs(E_fwd, 20))
+    _ri = {p: i for i, p in enumerate(ROWS)}
+    _lab = np.array([_ri.get(p, -1) for s in tr for p in root_paths(s)]); _m = _lab >= 0
+    _LAYERS = [0, 4, 8, 12, 14, 16, 18, 20, 24, 28, 32]
+    _reads = np.load(CACHE / f"syntax/llama-3.1-8b/train_layers{'-'.join(map(str, _LAYERS))}.npy", mmap_mode="r")
+    llama_by_layer = {}
+    for _k, _l in enumerate(_LAYERS):
+        _H = np.zeros((len(ROWS), _reads.shape[2])); np.add.at(_H, _lab[_m], np.asarray(_reads[_k][_m], dtype=np.float32))
+        llama_by_layer[_l] = _H / np.bincount(_lab[_m], minlength=len(ROWS))[:, None]
+    from collections import Counter as _Counter
+    _occ = _Counter(p for s in tr for p in root_paths(s))
+    FREQ = np.array([_occ[p] for p in ROWS])
+    REF = {"forward kernel (data)": E_fwd, "theory (fit to forward kernel)": E_theory, "tree-neighbourhood kernel": CODES["corpus kernel"]}
+    return E_fwd, FREQ, REF, llama_by_layer
+
+
+@app.cell
+def _(FIGURES, FREQ, REF, ROWS, llama_by_layer, np, plt, save_figure, spearmanr):
+    def rdm(X):
+        X = X - X.mean(0); G = X @ X.T; d = np.diag(G)
+        return np.sqrt(np.maximum(d[:, None] + d[None] - 2 * G, 0))
+
+
+    _keep = np.flatnonzero(FREQ >= 100); _iu = np.triu_indices(len(_keep), 1)
+    rsa = {n: [spearmanr(rdm(H[_keep])[_iu], rdm(R[_keep])[_iu])[0] for H in llama_by_layer.values()] for n, R in REF.items()}
+    for _n, _v in rsa.items():
+        print(f"RSA with Llama by layer, {_n:32s}: " + " ".join(f"{x:.2f}" for x in _v))
+    _show = sorted(np.argsort(-FREQ)[:40], key=lambda i: (ROWS[i][-1:] , ROWS[i]))
+    _labels = [" > ".join(ROWS[i]) or "root" for i in _show]
+    _fig, _axes = plt.subplots(1, 5, figsize=(26, 5.6), gridspec_kw={"width_ratios": [1, 1, 1, 1, 1.25]})
+    _panels = {"Llama layer 14 (raw)": llama_by_layer[14], **REF}
+    for _ax, (_t, _X) in zip(_axes, _panels.items()):
+        _D = rdm(_X[_show]); _ax.imshow(_D / _D.max(), cmap="viridis"); _ax.set_title(_t, fontsize=10)
+        _ax.set_xticks([]); _ax.set_yticks(range(len(_show)), _labels if _ax is _axes[0] else [""] * len(_show), fontsize=5)
+    for _n, _v in rsa.items():
+        _axes[4].plot(list(llama_by_layer), _v, marker="o", label=_n)
+    _axes[4].set_xlabel("Llama layer"); _axes[4].set_ylabel("RSA (Spearman of distances)"); _axes[4].legend(frameon=False, fontsize=7)
+    _axes[4].set_title(f"agreement by layer ({len(_keep)} positions)", fontsize=10)
+    _fig.tight_layout(); save_figure(_fig, FIGURES / "syntax_rdms_kernel_theory_llama.png")
+    return
+
+
+@app.cell
+def _(COMMON, E_fwd, FIGURES, ROWS, features, llama_by_layer, np, pcs, plt, save_figure, spearmanr, tr):
+    _R = sorted({r for p in ROWS for r in p}); _X = features("path sum + last 1")
+    _vecs = lambda Y: np.linalg.lstsq(_X, pcs(Y, 20), rcond=None)[0][1:1 + len(_R)]   # path-sum coefficient per relation
+    _types = [t for t in COMMON if t in _R]; _ix = [_R.index(t) for t in _types]
+    _UPOS = sorted({u for s in tr for u in s["upos"]}); _pos = {}
+    for _s in tr:
+        for _j, (_h, _r) in enumerate(zip(_s["heads"], _s["rels"])):
+            if _h >= 0 and _r in _types:
+                _v = np.zeros(len(_UPOS)); _v[_UPOS.index(_s["upos"][_j])] += 1; _v[_UPOS.index(_s["upos"][_h])] -= 1
+                _pos.setdefault(_r, []).append(_v)
+    _cos = lambda V: (lambda W: W @ W.T)((V - V.mean(0)) / np.linalg.norm(V - V.mean(0), axis=1, keepdims=True))
+    _G = {"Llama layer 14 (raw)": _cos(_vecs(llama_by_layer[14])[_ix]), "forward kernel": _cos(_vecs(E_fwd)[_ix]),
+          "part of speech": _cos(np.array([np.mean(_pos[t], 0) for t in _types]))}
+    _iu = np.triu_indices(len(_types), 1)
+    _part = lambda a, b, z: spearmanr(a - np.polyval(np.polyfit(z, a, 1), z), b - np.polyval(np.polyfit(z, b, 1), z))[0]
+    print(f"relation vectors, Llama vs forward kernel {spearmanr(_G['forward kernel'][_iu], _G['Llama layer 14 (raw)'][_iu])[0]:.2f} | vs part of speech "
+          f"{spearmanr(_G['part of speech'][_iu], _G['Llama layer 14 (raw)'][_iu])[0]:.2f} | forward kernel beyond part of speech "
+          f"{_part(_G['forward kernel'][_iu], _G['Llama layer 14 (raw)'][_iu], _G['part of speech'][_iu]):.2f}")
+    _fig, _axes = plt.subplots(1, 3, figsize=(15, 4.6))
+    for _a, (_t, _M) in zip(_axes, _G.items()):
+        _a.imshow(_M, cmap="RdBu_r", vmin=-1, vmax=1); _a.set_title(f"relation vectors: {_t}", fontsize=10)
+        _a.set_xticks(range(len(_types)), _types, rotation=90, fontsize=7); _a.set_yticks(range(len(_types)), _types, fontsize=7)
+    _fig.tight_layout(); save_figure(_fig, FIGURES / "syntax_relation_vectors_forward.png")
     return
 
 

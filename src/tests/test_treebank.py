@@ -102,3 +102,14 @@ def test_typed_path_counts_follow_every_path_up_to_length():
     assert cat[(("d", "det"),), "DET"] == 1
     assert cat[(("u", "nsubj"), ("d", "obj")), "NOUN"] == 1
     assert (("u", "nsubj"), ("d", "nsubj")) not in {p for p, _ in cat}           # no stepping back down to itself
+
+
+def test_forward_counts_record_the_upcoming_classes_and_attachment_sites():
+    """'The' (the subject's determiner): the next word 'cat' attaches to 'chases', The's grandparent; two ahead,
+    'chases' attaches to the root, so elsewhere."""
+    from src.code.treebank import forward_counts
+    s = {"heads": [1, 2, -1, 4, 2, 2], "rels": ["det", "nsubj", "root", "det", "obj", "punct"],
+         "upos": ["DET", "NOUN", "VERB", "DET", "NOUN", "PUNCT"]}
+    words, sites = forward_counts([s], rows=[("nsubj", "det")], offsets=(1, 2), classes=["DET", "NOUN", "VERB", "PUNCT"])
+    assert words[0].tolist() == [0, 1, 0, 0, 0,   0, 0, 1, 0, 0]          # (+1: NOUN), (+2: VERB); last column of a block = END
+    assert sites[0].tolist() == [0, 0, 1, 0, 0,   0, 0, 0, 0, 1]          # +1 attaches to its grandparent, +2 elsewhere
