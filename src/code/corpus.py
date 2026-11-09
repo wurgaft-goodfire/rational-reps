@@ -173,6 +173,27 @@ def full_embedding(C, V, target, d=None, device="cuda", eps=0.01, rows=None):
     return (U[:, :k] * lam[:k] ** power).cpu().numpy()
 
 
+def ppmi_embedding(C, d=300, cds=0.75, device="cuda", exact=False, chunk=5000):
+    """(V, d) word vectors from a co-occurrence matrix by Levy, Goldberg & Dagan's (2015) recipe for SVD: positive
+    PMI with the context distribution smoothed (P(c)^cds), the d leading singular modes with the singular values
+    split evenly between the word and context factors (eigenvalue weighting p = 1/2), and the two factors summed
+    (w + c). ``exact`` uses a full SVD, otherwise a randomised one."""
+    import torch
+    C = torch.as_tensor(np.asarray(C), dtype=torch.float32, device=device)
+    rows, cols = C.sum(1), C.sum(0)
+    Z = rows.sum(); pw = rows / Z; pc = cols ** cds; pc = pc / pc.sum()
+    M = torch.empty_like(C)
+    for a in range(0, len(C), chunk):                                     # PPMI in place, chunk by chunk
+        P = C[a:a + chunk] / Z
+        M[a:a + chunk] = torch.log(P.clamp(min=1e-30) / (pw[a:a + chunk, None] * pc[None])).clamp(min=0)
+    del C
+    if exact:
+        U, S, Vh = torch.linalg.svd(M.double(), full_matrices=False); U, S, V = U[:, :d], S[:d], Vh[:d].T
+    else:
+        U, S, V = torch.svd_lowrank(M, q=d + 20, niter=4); U, S, V = U[:, :d], S[:d], V[:, :d]
+    return ((U + V) * S.sqrt()).cpu().numpy()
+
+
 def collapse_phrases(ids, docs, phrases, V):
     """The id stream with every in-document occurrence of ``phrases[p]`` (a list of ids) replaced by the single
     id ``V + p``; longer phrases take precedence over their prefixes, occurrences never overlap. Returns

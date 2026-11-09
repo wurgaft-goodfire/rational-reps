@@ -65,14 +65,14 @@ def context_counts(sentences, child_types, classes):
     return np.array(counts), rows, cols
 
 
-def typed_path_counts(sentences, max_len):
+def typed_path_counts(sentences, max_len, key="upos"):
     """``{root path: Counter{(typed path, class): count}}``: from every word, every path through its tree of
-    up to ``max_len`` steps without revisiting a word, and the part of speech at its end. A step up is
+    up to ``max_len`` steps without revisiting a word, and the class at its end (``s[key]``). A step up is
     ("u", relation of the word left), a step down ("d", relation of the child reached)."""
     from collections import Counter
     out = {}
     for s in sentences:
-        heads, rels, upos = s["heads"], s["rels"], s["upos"]
+        heads, rels, upos = s["heads"], s["rels"], s[key]
         nbrs = [[] for _ in heads]
         for j, h in enumerate(heads):
             if h >= 0:

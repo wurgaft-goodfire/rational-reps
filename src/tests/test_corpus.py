@@ -301,3 +301,17 @@ def test_analogy_accuracy_excludes_the_query_words_from_the_candidates():
     index = {"a": 0, "b": 1, "c": 2, "d": 3}
     assert analogy_accuracy(E, index, [("a", "b", "c", "d")], device="cpu") == 1.0
     assert analogy_accuracy(E, index, [("a", "b", "c", "d")], exclude_queries=False, device="cpu") == 0.0
+
+
+def test_ppmi_embedding_follows_levy_goldberg_dagan():
+    """PPMI with context-distribution smoothing (P(c)^0.75), truncated SVD, singular values split evenly between
+    word and context factors, and the two summed: rows match the dense computation."""
+    from src.code.corpus import ppmi_embedding
+    rng = np.random.default_rng(0)
+    C = rng.poisson(3.0, size=(30, 30)).astype(np.float64); C = C + C.T
+    P = C / C.sum(); pw = P.sum(1); pc = P.sum(0) ** 0.75; pc = pc / pc.sum()
+    M = np.maximum(np.log(np.maximum(P, 1e-300) / np.outer(pw, pc)), 0)
+    U, S, Vt = np.linalg.svd(M)
+    want = U[:, :5] * np.sqrt(S[:5]) + Vt[:5].T * np.sqrt(S[:5])
+    got = ppmi_embedding(C, d=5, device="cpu", exact=True)
+    assert np.allclose(np.abs(got), np.abs(want), atol=1e-6)            # SVD signs are arbitrary per mode
