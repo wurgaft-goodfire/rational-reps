@@ -59,6 +59,7 @@ if __name__ == "__main__":
             X = torch.as_tensor(np.asarray(H[k], np.float32), device="cuda"); X = X - X.mean(0)
             _, S, V = torch.svd_lowrank(X[::4], q=532, niter=4)              # top 512 PCs, unsupervised, to fit on the GPU
             Z = (X @ V[:, :512]).cpu().numpy(); share = float((S[:512] ** 2).sum() / (X[::4] ** 2).sum()); del X
+            np.save(OUT / f"llama_layer{layer}_pcs.npy", Z.astype(np.float16))
             print(f"Llama layer {layer} (top 512 PCs, {share:.0%} of variance):", flush=True)
             pickle.dump(fit_all(Z, sents, vocab), open(OUT / f"llama_layer{layer}.pkl", "wb"))
     elif sys.argv[1] == "corpus":
@@ -73,8 +74,10 @@ if __name__ == "__main__":
                 n += 1
         print(f"parser kernel: {n:,} word instances x {len(cols):,} columns, {len(V):,} entries", flush=True)
         X = torch.sparse_coo_tensor(torch.tensor([I, J]), torch.tensor(V, dtype=torch.float32), (n, len(cols))).coalesce().cuda()
-        U, S, _ = torch.svd_lowrank(X, q=70, niter=6)
+        U, S, V = torch.svd_lowrank(X, q=70, niter=6)
         codes = (U[:, :50] * S[:50].sqrt()).cpu().numpy()
+        np.save(OUT / "corpus_codes.npy", codes); np.save(OUT / "corpus_column_factors.npy", (V[:, :50] * S[:50].sqrt()).cpu().numpy())
+        pickle.dump(sorted(cols, key=cols.get), open(OUT / "corpus_columns.pkl", "wb"))
         print("corpus codes:", flush=True)
         pickle.dump(fit_all(codes, corpus, vocab), open(OUT / "corpus.pkl", "wb"))
     else:
