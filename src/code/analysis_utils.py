@@ -4,7 +4,7 @@ wrote every array this module reads."""
 import os
 
 import numpy as np
-from omegaconf import OmegaConf, open_dict
+from omegaconf import OmegaConf
 
 from .config import run_key
 
@@ -45,6 +45,20 @@ def _evaluation_path(config):
     return path if path is not None and os.path.exists(path) else None
 
 
+def same_run(config, dataset):
+    """Whether the run recorded in ``config.run_dir`` was trained under this resolved config on this
+    task: an equal `kernel_hash`, or else a saved evaluation of the `same_task`."""
+    from .data import kernel_hash, same_task
+    recorded = OmegaConf.load(os.path.join(config.run_dir, "config_resolved.yaml"))
+    exclude = [*config.cfg.run_key_exclude, "kernel"]
+    if run_key(recorded, exclude) != run_key(config.cfg, exclude):
+        return False
+    if recorded.kernel == kernel_hash(dataset):
+        return True
+    path = _evaluation_path(config)
+    return path is not None and same_task(dataset, load_evaluation(path))
+
+
 def has_run(overrides, name=None, cache_dir=None):
     """Whether `load_run` would find a saved evaluation for these overrides."""
     from .train import resolve_config
@@ -61,7 +75,7 @@ def load_run(overrides, name=None, cache_dir=None, project=True):
     the coordinates of `readout_basis`: the directions of the width-dimensional space the readout
     reads, hence the ones the loss constrains. The logits are unchanged by it. ``project=False``
     returns the arrays as the model produced them."""
-    from .data import init_dataset, kernel_hash
+    from .data import init_dataset
     from .train import resolve_config
     config = resolve_config(overrides, name=name, cache_dir=cache_dir)
     command = "uv run python -m src.code.train " + " ".join(list(overrides) + ([f"name={name}"] if name else []))
@@ -69,10 +83,7 @@ def load_run(overrides, name=None, cache_dir=None, project=True):
     if path is None:
         raise FileNotFoundError(f"no saved evaluation under {config.run_dir}; train it with\n  {command}")
     dataset = init_dataset(config)
-    with open_dict(config.cfg):
-        config.cfg.kernel = kernel_hash(dataset)
-    exclude = config.cfg.run_key_exclude
-    if run_key(OmegaConf.load(os.path.join(config.run_dir, "config_resolved.yaml")), exclude) != run_key(config.cfg, exclude):
+    if not same_run(config, dataset):
         raise RuntimeError(f"{config.run_dir} was trained under a different resolved config or task "
                            f"than the overrides now build; retrain it with\n  {command} overwrite=true")
     run = dict(config=config, dataset=dataset, **load_evaluation(path))

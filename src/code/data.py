@@ -26,6 +26,19 @@ def kernel_hash(dataset):
     return hashlib.sha1(repr(T.shape).encode() + T.tobytes()).hexdigest()[:16]
 
 
+def same_task(dataset, evaluation, atol=1e-5):
+    """Whether a saved evaluation's ``targets`` are this dataset's exact predictions on its ``inputs``,
+    within ``atol``: a GPU and a CPU round the same task differently in float32 (3e-7 at most on
+    sequences of 12), so `kernel_hash` differs between them."""
+    inputs, targets = evaluation["inputs"], evaluation["targets"]
+    same_tokens = ((inputs[:, 0] == dataset.start_token).all() if dataset.sequential
+                   else np.array_equal(inputs, dataset.model_inputs().cpu().numpy()))
+    if not same_tokens:
+        return False
+    exact = dataset.optimal_predictions(torch.as_tensor(inputs, device=dataset.device)).cpu().numpy()
+    return exact.shape == targets.shape and np.allclose(exact, targets, rtol=0, atol=atol)
+
+
 def apply_lapse(P, lapse=0.05):
     """Mix a conditional with the uniform distribution: ``(1 - lapse) p + lapse / C``. A target with
     zeros is not identified by the loss — KL weights an outcome by its true probability, so an

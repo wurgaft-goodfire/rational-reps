@@ -11,7 +11,8 @@ from dotenv import load_dotenv
 from pyprojroot import here
 from omegaconf import DictConfig, OmegaConf, open_dict
 from .models import init_model, load_model, MODEL_CLASSES
-from .config import Config, clean_dirname, run_key
+from .analysis_utils import same_run
+from .config import Config, clean_dirname
 from .data import init_dataset, kernel_hash
 from .eval import Evaluator
 from .geometry import modes, profiled_fit
@@ -181,10 +182,9 @@ def _run_exists(config, dataset):
     task tensor* is already on disk; a stale or ``overwrite=true`` run is wiped so training
     re-runs."""
     resolved_path = os.path.join(config.run_dir, "config_resolved.yaml")
+    stale = os.path.exists(resolved_path) and not same_run(config, dataset)
     with open_dict(config.cfg):
         config.cfg.kernel = kernel_hash(dataset)
-    exclude = config.cfg.run_key_exclude
-    stale = os.path.exists(resolved_path) and run_key(OmegaConf.load(resolved_path), exclude) != run_key(config.cfg, exclude)
     config.to_yaml(resolved_path)
     if os.path.exists(config.output_dir) and len(os.listdir(config.output_dir)) > 0:
         if not config.cfg.overwrite and not stale:
